@@ -48,10 +48,21 @@ public final class ConfigStore: @unchecked Sendable {
     private func ensureDefaultRules() {
         let fm = FileManager.default
         if !fm.fileExists(atPath: configDir.path) {
-            try? fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(
+                at: configDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: configDir.path)
         }
         if !fm.fileExists(atPath: rulesFile.path) {
             saveRules(Self.defaultRules)
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rulesFile.path)
+        }
+        if fm.fileExists(atPath: rememberedFile.path) {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rememberedFile.path)
         }
     }
 
@@ -68,6 +79,7 @@ public final class ConfigStore: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(rules) {
             try? data.write(to: rulesFile, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rulesFile.path)
         }
     }
 
@@ -89,6 +101,7 @@ public final class ConfigStore: @unchecked Sendable {
         let sorted = map.values.sorted { $0.lookupKey < $1.lookupKey }
         if let data = try? encoder.encode(sorted) {
             try? data.write(to: rememberedFile, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rememberedFile.path)
         }
     }
 }

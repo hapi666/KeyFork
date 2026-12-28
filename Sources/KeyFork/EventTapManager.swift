@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Carbon
 import CoreGraphics
 import KeyForkCore
 
@@ -94,6 +95,11 @@ public final class EventTapManager: @unchecked Sendable {
         }
 
         guard type == .keyDown else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Never intercept or show HUD while macOS Secure Event Input (password fields, 1Password, sudo) is active
+        if IsSecureEventInputEnabled() {
             return Unmanaged.passUnretained(event)
         }
 

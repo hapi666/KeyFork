@@ -199,7 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if isPaused {
             statusTitle = "状态：已暂停"
         } else if tapActive {
-            statusTitle = "状态：运行中（已监听冲突热键）"
+            statusTitle = "状态：运行中 · \(tapManager.activeLayer.rawValue)"
         } else {
             statusTitle = "状态：未启动（请授予辅助功能/输入监控权限）"
         }
@@ -211,6 +211,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let grant = NSMenuItem(title: "打开「系统设置 → 辅助功能」…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
             grant.target = self
             menu.addItem(grant)
+        }
+        if !tapActive || tapManager.activeLayer != .hid {
+            let listen = NSMenuItem(title: "打开「系统设置 → 输入监控」…", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
+            listen.target = self
+            menu.addItem(listen)
         }
 
         menu.addItem(.separator())
@@ -283,6 +288,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        attemptStartTap(promptIfNeeded: false)
+    }
+
+    @objc private func openInputMonitoringSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
         attemptStartTap(promptIfNeeded: false)

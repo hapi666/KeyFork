@@ -15,12 +15,19 @@ public enum ChooserKeyAction: Sendable {
     case cancel
 }
 
+public enum TapLayer: String, Sendable {
+    case none = "未启动"
+    case hid = "HID 底层（可抢在全局热键前拦截）"
+    case session = "Session 层（可能晚于全局热键）"
+}
+
 public final class EventTapManager: @unchecked Sendable {
     private let engine: ConflictEngine
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isPaused = false
     private var isChooserOpen = false
+    public private(set) var activeLayer: TapLayer = .none
 
     public var onConflict: ((KeyCombo, FrontmostAppContext?, [ShortcutCandidate]) -> Void)?
     public var onChooserKey: ((ChooserKeyAction) -> Void)?
@@ -50,22 +57,40 @@ public final class EventTapManager: @unchecked Sendable {
 
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let manager = Unmanaged<EventTapManager>.fromOpaque(userInfo).takeUnretainedValue()
+            return manager.handleEvent(type: type, event: event)
+        }
 
-        guard let tap = CGEvent.tapCreate(
+        // Prefer .cghidEventTap so KeyFork intercepts BEFORE Carbon RegisterEventHotKey (e.g. Clipy).
+        var createdTap: CFMachPort?
+        if let hidTap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: refcon
+        ) {
+            createdTap = hidTap
+            activeLayer = .hid
+        } else if let sessionTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let manager = Unmanaged<EventTapManager>.fromOpaque(userInfo).takeUnretainedValue()
-                return manager.handleEvent(type: type, event: event)
-            },
+            callback: callback,
             userInfo: refcon
-        ) else {
+        ) {
+            createdTap = sessionTap
+            activeLayer = .session
+        } else {
+            activeLayer = .none
             return false
         }
 
+        guard let tap = createdTap else { return false }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -84,6 +109,7 @@ public final class EventTapManager: @unchecked Sendable {
         }
         runLoopSource = nil
         eventTap = nil
+        activeLayer = .none
     }
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {

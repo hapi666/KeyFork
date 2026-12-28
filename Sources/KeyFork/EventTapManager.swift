@@ -2,9 +2,36 @@ import Foundation
 import AppKit
 import Carbon
 import CoreGraphics
+import Darwin
 import KeyForkCore
 
 public let kKeyForkPassthroughMagic: Int64 = 0x4B46_5041_5353 // "KF_PASS"
+
+/// Direct-to-PID event poster modeled on macOS SkyLight SLEventPostToPid (fallback: CGEvent.postToPid).
+/// Stamps timestamp and eventTargetUnixProcessID so Electron/Chromium accepts the synthetic key chord
+/// while completely bypassing Carbon RegisterEventHotKey (e.g. Clipy).
+private final class PIDEventPoster: @unchecked Sendable {
+    static let shared = PIDEventPoster()
+    private typealias PostToPIDFn = @convention(c) (pid_t, CGEvent) -> Void
+    private let postToPID: PostToPIDFn?
+
+    private init() {
+        let lib = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL)
+        let sym = (lib.flatMap { dlsym($0, "SLEventPostToPid") })
+            ?? dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SLEventPostToPid")
+        self.postToPID = sym.map { unsafeBitCast($0, to: PostToPIDFn.self) }
+    }
+
+    func post(_ event: CGEvent, to pid: Int32) {
+        event.timestamp = DispatchTime.now().uptimeNanoseconds
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        if let postToPID {
+            postToPID(pid, event)
+        } else {
+            event.postToPid(pid)
+        }
+    }
+}
 
 public enum ChooserKeyAction: Sendable {
     case selectIndex(Int)
@@ -246,13 +273,13 @@ public final class EventTapManager: @unchecked Sendable {
         return flags
     }
 
-    private static func modifierKeyCodes(for mods: KeyModifiers) -> [CGKeyCode] {
-        var codes: [CGKeyCode] = []
-        if mods.contains(.command) { codes.append(0x37) } // Left Command
-        if mods.contains(.option)  { codes.append(0x3A) } // Left Option
-        if mods.contains(.control) { codes.append(0x3B) } // Left Control
-        if mods.contains(.shift)   { codes.append(0x38) } // Left Shift
-        return codes
+    private static func modifierKeys(for mods: KeyModifiers) -> [(code: CGKeyCode, flag: CGEventFlags)] {
+        var keys: [(CGKeyCode, CGEventFlags)] = []
+        if mods.contains(.command) { keys.append((55, .maskCommand)) }   // Left Command
+        if mods.contains(.shift)   { keys.append((56, .maskShift)) }     // Left Shift
+        if mods.contains(.option)  { keys.append((58, .maskAlternate)) } // Left Option
+        if mods.contains(.control) { keys.append((59, .maskControl)) }   // Left Control
+        return keys
     }
 
     /// Dispatches the selected candidate's shortcut to either the frontmost PID or global hotkey layer.
@@ -267,20 +294,44 @@ public final class EventTapManager: @unchecked Sendable {
             if let targetApp = NSRunningApplication(processIdentifier: pid), !targetApp.isActive {
                 targetApp.activate()
             }
-            // Post at .cgSessionEventTap: sits AFTER Carbon RegisterEventHotKey (so Clipy does not fire)
-            // and BEFORE the focused app's normal WindowServer -> AppKit -> Electron/Chromium pipeline.
-            if let source = CGEventSource(stateID: .privateState),
-               let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
-                down.flags = flags
-                down.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
-                down.post(tap: .cgSessionEventTap)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) {
-                guard let source = CGEventSource(stateID: .privateState),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return }
-                up.flags = flags
-                up.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
-                up.post(tap: .cgSessionEventTap)
+            let modKeys = modifierKeys(for: mods)
+            // Build and send the whole chord using one shared .privateState CGEventSource
+            // on a short serial background queue (8ms spacing), matching DSH CUA macOS KeyboardInput.
+            DispatchQueue.global(qos: .userInteractive).async {
+                guard let source = CGEventSource(stateID: .privateState) else { return }
+                var runningFlags: CGEventFlags = []
+                var chordEvents: [(down: CGEvent, up: CGEvent)] = []
+
+                for mod in modKeys {
+                    let releasedFlags = runningFlags
+                    runningFlags.formUnion(mod.flag)
+                    if let d = CGEvent(keyboardEventSource: source, virtualKey: mod.code, keyDown: true),
+                       let u = CGEvent(keyboardEventSource: source, virtualKey: mod.code, keyDown: false) {
+                        d.flags = runningFlags
+                        u.flags = releasedFlags
+                        d.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                        u.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                        chordEvents.append((d, u))
+                    }
+                }
+
+                if let d = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                   let u = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    d.flags = runningFlags
+                    u.flags = runningFlags
+                    d.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                    u.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                    chordEvents.append((d, u))
+                }
+
+                for pair in chordEvents {
+                    PIDEventPoster.shared.post(pair.down, to: pid)
+                    Thread.sleep(forTimeInterval: 0.008)
+                }
+                for pair in chordEvents.reversed() {
+                    PIDEventPoster.shared.post(pair.up, to: pid)
+                    Thread.sleep(forTimeInterval: 0.008)
+                }
             }
         case .globalPassthrough:
             // Post to HID tap so WindowServer delivers it to the global hotkey owner (e.g. Clipy).

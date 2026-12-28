@@ -32,6 +32,16 @@ public struct KeyModifiers: OptionSet, Hashable, Codable, Sendable {
         return mods
     }
 
+    /// Cocoa NSEvent.ModifierFlags bitmask (Shift = 1<<17, Control = 1<<18, Option = 1<<19, Command = 1<<20)
+    public static func fromCocoaFlags(_ flags: Int) -> KeyModifiers {
+        var mods: KeyModifiers = []
+        if (flags & (1 << 17)) != 0 { mods.insert(.shift) }
+        if (flags & (1 << 18)) != 0 { mods.insert(.control) }
+        if (flags & (1 << 19)) != 0 { mods.insert(.option) }
+        if (flags & (1 << 20)) != 0 { mods.insert(.command) }
+        return mods
+    }
+
     /// Accessibility AXMenuItemCmdModifiers bitmask:
     /// 0 = Cmd only, 1 = Shift+Cmd, 2 = Option+Cmd, 4 = Control+Cmd, 8 = No Cmd
     public static func fromAXMenuModifiers(_ axMods: Int) -> KeyModifiers {

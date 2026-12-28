@@ -133,10 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshGlobalScanners() {
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
-        let clipy = ClipyScanner.scanLive(runningBundleIDs: running)
+        let runningHotkeys = GenericPlistHotkeyScanner.scanLiveRunningApps()
+        let systemHotkeys = SymbolicHotKeyScanner.scanLive()
         engine.updateCustomRules(store.loadRules())
-        engine.setGlobalCandidates(clipy)
+        engine.setGlobalCandidates(runningHotkeys + systemHotkeys)
     }
 
     private func attemptStartTap(promptIfNeeded: Bool) {
@@ -220,18 +220,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // Global hotkeys discovered
+        // Global hotkeys discovered (split app hotkeys vs system hotkeys)
         let globals = engine.allGlobalCandidates()
-        let header = NSMenuItem(title: "已发现的后台全局热键 (\(globals.count))", action: nil, keyEquivalent: "")
+        let appHotkeys = globals.filter { $0.source != .systemHotkey }
+            .sorted { ($0.appName, $0.keyCombo.displayString) < ($1.appName, $1.keyCombo.displayString) }
+        let sysHotkeys = globals.filter { $0.source == .systemHotkey }
+            .sorted { $0.keyCombo.displayString < $1.keyCombo.displayString }
+
+        let header = NSMenuItem(title: "已自动发现的后台应用热键 (\(appHotkeys.count))", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
-        if globals.isEmpty {
-            let none = NSMenuItem(title: "  无（确认 Clipy 等工具已运行）", action: nil, keyEquivalent: "")
+        if appHotkeys.isEmpty {
+            let none = NSMenuItem(title: "  无（未在运行中应用发现全局热键）", action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
         } else {
-            for g in globals.sorted(by: { $0.keyCombo.displayString < $1.keyCombo.displayString }) {
+            for g in appHotkeys.prefix(12) {
                 let row = NSMenuItem(
                     title: "  \(g.keyCombo.displayString)  \(g.appName) — \(g.actionTitle)",
                     action: nil,
@@ -240,6 +245,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 row.isEnabled = false
                 menu.addItem(row)
             }
+            if appHotkeys.count > 12 {
+                let moreItem = NSMenuItem(title: "  还有 \(appHotkeys.count - 12) 条…", action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                for g in appHotkeys.dropFirst(12) {
+                    let row = NSMenuItem(title: "\(g.keyCombo.displayString)  \(g.appName) — \(g.actionTitle)", action: nil, keyEquivalent: "")
+                    row.isEnabled = false
+                    sub.addItem(row)
+                }
+                moreItem.submenu = sub
+                menu.addItem(moreItem)
+            }
+        }
+
+        if !sysHotkeys.isEmpty {
+            let sysParent = NSMenuItem(title: "macOS 系统快捷键 (\(sysHotkeys.count))", action: nil, keyEquivalent: "")
+            let sysMenu = NSMenu()
+            for s in sysHotkeys {
+                let row = NSMenuItem(title: "\(s.keyCombo.displayString)  \(s.actionTitle)", action: nil, keyEquivalent: "")
+                row.isEnabled = false
+                sysMenu.addItem(row)
+            }
+            sysParent.submenu = sysMenu
+            menu.addItem(sysParent)
         }
 
         // Remembered choices

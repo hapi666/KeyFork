@@ -246,31 +246,82 @@ public final class EventTapManager: @unchecked Sendable {
         return flags
     }
 
+    private static func modifierKeyCodes(for mods: KeyModifiers) -> [CGKeyCode] {
+        var codes: [CGKeyCode] = []
+        if mods.contains(.command) { codes.append(0x37) } // Left Command
+        if mods.contains(.option)  { codes.append(0x3A) } // Left Option
+        if mods.contains(.control) { codes.append(0x3B) } // Left Control
+        if mods.contains(.shift)   { codes.append(0x38) } // Left Shift
+        return codes
+    }
+
     /// Dispatches the selected candidate's shortcut to either the frontmost PID or global hotkey layer.
+    @MainActor
     public static func dispatch(candidate: ShortcutCandidate) {
         let keyCode = candidate.keyCombo.keyCode
-        let flags = cgFlags(from: candidate.keyCombo.modifiers)
-
-        guard let source = CGEventSource(stateID: .combinedSessionState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
-            return
-        }
-
-        down.flags = flags
-        up.flags = flags
-        down.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
-        up.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+        let mods = candidate.keyCombo.modifiers
+        let flags = cgFlags(from: mods)
 
         switch candidate.dispatch {
         case .frontmostPid(let pid):
-            // Direct-to-PID delivery bypasses Carbon RegisterEventHotKey global handlers (e.g. Clipy).
-            down.postToPid(pid)
-            up.postToPid(pid)
+            if let targetApp = NSRunningApplication(processIdentifier: pid), !targetApp.isActive {
+                targetApp.activate()
+            }
+            let modCodes = modifierKeyCodes(for: mods)
+            // 1. Press modifiers (flagsChanged)
+            if let source = CGEventSource(stateID: .privateState) {
+                for modCode in modCodes {
+                    if let modDown = CGEvent(keyboardEventSource: source, virtualKey: modCode, keyDown: true) {
+                        modDown.type = .flagsChanged
+                        modDown.flags = flags
+                        modDown.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                        modDown.postToPid(pid)
+                    }
+                }
+            }
+            // 2. Send keyDown after brief settle delay so Chromium/Electron sees active modifier state
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                guard let source = CGEventSource(stateID: .privateState),
+                      let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) else { return }
+                down.flags = flags
+                down.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                down.postToPid(pid)
+            }
+            // 3. Send keyUp
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                guard let source = CGEventSource(stateID: .privateState),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return }
+                up.flags = flags
+                up.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                up.postToPid(pid)
+            }
+            // 4. Release modifiers
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.050) {
+                guard let source = CGEventSource(stateID: .privateState) else { return }
+                for modCode in modCodes.reversed() {
+                    if let modUp = CGEvent(keyboardEventSource: source, virtualKey: modCode, keyDown: false) {
+                        modUp.type = .flagsChanged
+                        modUp.flags = []
+                        modUp.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                        modUp.postToPid(pid)
+                    }
+                }
+            }
         case .globalPassthrough:
             // Post to HID tap so WindowServer delivers it to the global hotkey owner (e.g. Clipy).
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            if let source = CGEventSource(stateID: .privateState),
+               let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+                down.flags = flags
+                down.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                down.post(tap: .cghidEventTap)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.020) {
+                guard let source = CGEventSource(stateID: .privateState),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return }
+                up.flags = flags
+                up.setIntegerValueField(.eventSourceUserData, value: kKeyForkPassthroughMagic)
+                up.post(tap: .cghidEventTap)
+            }
         }
     }
 }

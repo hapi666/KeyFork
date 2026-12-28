@@ -18,32 +18,9 @@ public final class ConfigStore: @unchecked Sendable {
         ensureDefaultRules()
     }
 
-    public static let defaultRules: [CustomShortcutRule] = [
-        CustomShortcutRule(
-            bundleIdentifier: "com.deepseek.dsh",
-            appName: "DeepSeek Harness",
-            key: "l",
-            modifiers: ["cmd"],
-            actionTitle: "聚焦底部聊天输入框 (dsh-session-nav)",
-            scope: "frontmost"
-        ),
-        CustomShortcutRule(
-            bundleIdentifier: "com.google.Chrome",
-            appName: "Google Chrome",
-            key: "l",
-            modifiers: ["cmd"],
-            actionTitle: "聚焦地址栏",
-            scope: "frontmost"
-        ),
-        CustomShortcutRule(
-            bundleIdentifier: "com.apple.Safari",
-            appName: "Safari",
-            key: "l",
-            modifiers: ["cmd"],
-            actionTitle: "聚焦地址栏",
-            scope: "frontmost"
-        )
-    ]
+    /// Zero-config by default: KeyFork auto-discovers native menus, background app plists,
+    /// editor keybindings, and Electron/Browser/Terminal apps without requiring manual rules.
+    public static let defaultRules: [CustomShortcutRule] = []
 
     private func ensureDefaultRules() {
         let fm = FileManager.default

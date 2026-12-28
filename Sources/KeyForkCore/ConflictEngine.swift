@@ -5,12 +5,21 @@ public struct FrontmostAppContext: Sendable, Equatable {
     public let appName: String
     public let bundleIdentifier: String
     public let appPath: String?
+    public let isRichWebOrEditor: Bool
 
-    public init(pid: Int32, appName: String, bundleIdentifier: String, appPath: String? = nil) {
+    public init(
+        pid: Int32,
+        appName: String,
+        bundleIdentifier: String,
+        appPath: String? = nil,
+        isRichWebOrEditor: Bool? = nil
+    ) {
         self.pid = pid
         self.appName = appName
         self.bundleIdentifier = bundleIdentifier
         self.appPath = appPath
+        self.isRichWebOrEditor = isRichWebOrEditor
+            ?? AppTypeClassifier.shared.isRichWebOrEditor(bundleIdentifier: bundleIdentifier, appPath: appPath)
     }
 }
 
@@ -131,10 +140,18 @@ public final class ConflictEngine: @unchecked Sendable {
     }
 
     /// Resolves what should happen when `combo` is pressed while `frontmost` is active.
+    ///
+    /// Three-layer zero-config resolution:
+    /// - Layer 1: Exact static match (editor keybindings / optional custom rules / live AXMenuBar).
+    /// - Layer 2: Adaptive inquiry for Electron / Browser / IDE / Terminal frontmost apps when pressing
+    ///            a background app's global hotkey (excludes macOS system hotkeys like ⌘Space to avoid noise).
+    /// - Layer 3: Explicit `forceAdaptive` (double-tap escape hatch) or a previously remembered choice
+    ///            for any frontmost app.
     public func resolve(
         combo: KeyCombo,
         frontmost: FrontmostAppContext?,
-        frontmostMenuItems: [ShortcutCandidate] = []
+        frontmostMenuItems: [ShortcutCandidate] = [],
+        forceAdaptive: Bool = false
     ) -> ConflictResolution {
         lock.lock()
         let globals = globalCandidatesByCombo[combo] ?? []
@@ -145,7 +162,7 @@ public final class ConflictEngine: @unchecked Sendable {
         var candidates: [ShortcutCandidate] = []
         var seenBundles: Set<String> = []
 
-        // 1. Frontmost custom rules (highest specificity for Electron/Web apps like DSH)
+        // 1. Layer 1a: Frontmost custom / auto-discovered editor rules
         if let frontmost {
             for rule in rules where rule.scope == "frontmost" && rule.bundleIdentifier == frontmost.bundleIdentifier {
                 if let ruleCombo = rule.toKeyCombo(), ruleCombo == combo {
@@ -166,16 +183,42 @@ public final class ConflictEngine: @unchecked Sendable {
                 }
             }
 
-            // 2. Frontmost native AXMenuBar items
+            // 2. Layer 1b: Frontmost native AXMenuBar items
             if !seenBundles.contains(frontmost.bundleIdentifier) {
                 if let menuHit = frontmostMenuItems.first(where: { $0.keyCombo == combo }) {
                     candidates.append(menuHit)
                     seenBundles.insert(frontmost.bundleIdentifier)
                 }
             }
+
+            // 3. Layer 2 (Electron/Web/IDE/Terminal) & Layer 3 (double-tap escape hatch / saved adaptive choice)
+            let lookupKey = "\(frontmost.bundleIdentifier)|\(combo.canonicalID)"
+            let hasRememberedForCombo = rem[lookupKey] != nil
+            let hasBackgroundAppGlobal = globals.contains { $0.source != .systemHotkey && $0.bundleIdentifier != frontmost.bundleIdentifier }
+            let shouldSynthesizeFrontmost = !seenBundles.contains(frontmost.bundleIdentifier) && (
+                (frontmost.isRichWebOrEditor && hasBackgroundAppGlobal)
+                || (forceAdaptive && !globals.isEmpty)
+                || (hasRememberedForCombo && !globals.isEmpty)
+            )
+
+            if shouldSynthesizeFrontmost {
+                candidates.append(
+                    ShortcutCandidate(
+                        id: "\(frontmost.bundleIdentifier):adaptive:\(combo.canonicalID)",
+                        appName: frontmost.appName,
+                        bundleIdentifier: frontmost.bundleIdentifier,
+                        actionTitle: "发送给当前应用 (\(frontmost.appName))",
+                        keyCombo: combo,
+                        source: .adaptiveFrontmost,
+                        dispatch: .frontmostPid(pid: frontmost.pid),
+                        appPath: frontmost.appPath
+                    )
+                )
+                seenBundles.insert(frontmost.bundleIdentifier)
+            }
         }
 
-        // 3. Background global hotkey candidates (e.g., Clipy)
+        // 4. Background global hotkey candidates (e.g., Clipy, Easydict, Maccy, macOS system)
         for g in globals {
             if !seenBundles.contains(g.bundleIdentifier) {
                 candidates.append(g)
@@ -187,8 +230,8 @@ public final class ConflictEngine: @unchecked Sendable {
             return .passthrough
         }
 
-        // Check remembered choice for this frontmost app + combo
-        if let frontmost {
+        // Check remembered choice for this frontmost app + combo (skip autoDispatch if user explicitly double-tapped to re-choose)
+        if !forceAdaptive, let frontmost {
             let lookupKey = "\(frontmost.bundleIdentifier)|\(combo.canonicalID)"
             if let saved = rem[lookupKey],
                let preferred = candidates.first(where: { $0.id == saved.preferredCandidateID }) {

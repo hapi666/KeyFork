@@ -135,7 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshGlobalScanners() {
         let runningHotkeys = GenericPlistHotkeyScanner.scanLiveRunningApps()
         let systemHotkeys = SymbolicHotKeyScanner.scanLive()
-        engine.updateCustomRules(store.loadRules())
+        let autoEditorRules = KeybindingsFileScanner.scanLive()
+        let userRules = store.loadRules()
+        engine.updateCustomRules(userRules + autoEditorRules)
         engine.setGlobalCandidates(runningHotkeys + systemHotkeys)
     }
 

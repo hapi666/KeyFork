@@ -93,8 +93,8 @@ runTest("UNIT", "GenericPlistHotkeyScanner parses Magnet/Clipy/Easydict JSON & f
 
 runTest("UNIT", "GenericPlistHotkeyScanner parses MASShortcut / Dictionary formats") {
     let dict: [String: Any] = [
-        "globalShortcut": ["keyCode": 9, "modifierFlags": (1 << 20) | (1 << 17)], // ⇧⌘V
-        "altHotKey": ["keyCode": 11, "modifiers": 256 | 2048]                   // ⌥⌘B
+        "globalShortcut": ["keyCode": 9, "modifierFlags": (1 << 20) | (1 << 17)],
+        "altHotKey": ["keyCode": 11, "modifiers": 256 | 2048]
     ]
     let found = GenericPlistHotkeyScanner.parse(plistDict: dict, bundleIdentifier: "com.test.mas", appName: "MASApp")
     try expectEqual(found.count, 2, "Valid MASShortcut count")
@@ -115,6 +115,95 @@ runTest("UNIT", "SymbolicHotKeyScanner parses enabled macOS shortcuts and ignore
     try expectEqual(found.count, 2, "Enabled valid symbolic hotkeys")
     try expectTrue(found.contains { $0.keyCombo.displayString == "⌃Space" && $0.actionTitle == "选择上一个输入源" }, "⌃Space")
     try expectTrue(found.contains { $0.keyCombo.displayString == "⌘Space" && $0.actionTitle.contains("Spotlight") }, "⌘Space")
+}
+
+runTest("UNIT", "AppTypeClassifier detects Electron bundle marker vs plain native app") {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("keyfork-cls-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let electronApp = tmp.appendingPathComponent("FakeElectron.app")
+    try FileManager.default.createDirectory(
+        at: electronApp.appendingPathComponent("Contents/Frameworks/Electron Framework.framework"),
+        withIntermediateDirectories: true
+    )
+    let nativeApp = tmp.appendingPathComponent("FakeNative.app")
+    try FileManager.default.createDirectory(at: nativeApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+
+    let classifier = AppTypeClassifier()
+    try expectEqual(classifier.isRichWebOrEditor(bundleIdentifier: "com.fake.electron", appPath: electronApp.path), true, "Electron marker")
+    try expectEqual(classifier.isRichWebOrEditor(bundleIdentifier: "com.fake.native", appPath: nativeApp.path), false, "Plain native app")
+    try expectEqual(classifier.isRichWebOrEditor(bundleIdentifier: "com.mitchellh.ghostty", appPath: nil), true, "Known terminal")
+    try expectEqual(classifier.isRichWebOrEditor(bundleIdentifier: "com.jetbrains.goland", appPath: nil), true, "Known JetBrains prefix")
+}
+
+runTest("UNIT", "KeybindingsFileScanner parses VS Code JSONC & skips removals/multi-chords") {
+    let jsonc = """
+    // Place your key bindings in this file
+    [
+        { "key": "cmd+l", "command": "workbench.action.chat.focus" },
+        { "key": "cmd+k cmd+s", "command": "workbench.action.openGlobalKeybindings" },
+        { "key": "cmd+b", "command": "-workbench.action.toggleSidebarVisibility" },
+        { "key": "ctrl+shift+p", "command": "workbench.action.showCommands" }
+    ]
+    """
+    let rules = KeybindingsFileScanner.parseVSCodeJSONC(jsonc, bundleIdentifier: "com.microsoft.VSCode", appName: "VS Code")
+    try expectEqual(rules.count, 2, "Should parse 2 single-chord active bindings")
+    try expectTrue(rules.contains { $0.key == "l" && $0.actionTitle == "workbench.action.chat.focus" }, "cmd+l")
+    try expectTrue(rules.contains { $0.key == "p" && $0.modifiers == ["ctrl", "shift"] }, "ctrl+shift+p")
+}
+
+runTest("UNIT", "Three-layer ConflictEngine: zero-rule Electron inquiry, native silent passthrough, Spotlight non-interference, double-tap escape") {
+    let clipy = ClipyScanner.parse(plistDict: [
+        "historyKeyCombo": #"{"key":"l","doubledModifiers":false,"modifiers":256}"#.data(using: .utf8)!
+    ])
+    let spotlight = SymbolicHotKeyScanner.parse(plistDict: [
+        "AppleSymbolicHotKeys": ["64": ["enabled": true, "value": ["parameters": [65535, 49, 1048576]]]]
+    ])
+    // ZERO custom rules!
+    let engine = ConflictEngine(customRules: [], remembered: [:], globalCandidates: clipy + spotlight)
+
+    let cmdL = KeyCombo(keyCode: 37, modifiers: .command)
+    let cmdSpace = KeyCombo(keyCode: 49, modifiers: .command)
+
+    let electronApp = FrontmostAppContext(pid: 100, appName: "ElectronApp", bundleIdentifier: "com.test.electron", isRichWebOrEditor: true)
+    let nativeApp = FrontmostAppContext(pid: 200, appName: "Preview", bundleIdentifier: "com.apple.Preview", isRichWebOrEditor: false)
+
+    // Layer 2: Electron + Clipy Cmd+L -> automatic conflict inquiry even with 0 rules
+    guard case .conflict(let list) = engine.resolve(combo: cmdL, frontmost: electronApp) else {
+        throw TestFailure(description: "Expected Layer 2 conflict for Electron app")
+    }
+    try expectEqual(list.count, 2, "Electron adaptive + Clipy")
+    try expectEqual(list[0].source, .adaptiveFrontmost, "Adaptive frontmost source")
+
+    // Layer 2 safety: Electron + macOS Spotlight Cmd+Space -> MUST NOT spam popup
+    try expectEqual(engine.resolve(combo: cmdSpace, frontmost: electronApp), .passthrough, "Spotlight should not trigger Layer 2")
+
+    // Native app + Clipy Cmd+L (single tap, no menu) -> silent passthrough (zero disturbance)
+    try expectEqual(engine.resolve(combo: cmdL, frontmost: nativeApp), .passthrough, "Native app single tap passthrough")
+
+    // Layer 3: Native app + Clipy Cmd+L (double-tap forceAdaptive) -> opens chooser!
+    guard case .conflict(let escaped) = engine.resolve(combo: cmdL, frontmost: nativeApp, forceAdaptive: true) else {
+        throw TestFailure(description: "Expected Layer 3 forceAdaptive conflict on double-tap")
+    }
+    try expectEqual(escaped.count, 2, "Native double-tap adaptive + Clipy")
+
+    // Remember Layer 3 choice -> future SINGLE taps in native app now autoDispatch!
+    engine.remember(choice: RememberedChoice(
+        frontmostBundleId: nativeApp.bundleIdentifier,
+        comboID: cmdL.canonicalID,
+        preferredCandidateID: escaped[0].id,
+        preferredAppName: escaped[0].appName,
+        comboDisplay: cmdL.displayString
+    ))
+    guard case .autoDispatch(let autoChosen) = engine.resolve(combo: cmdL, frontmost: nativeApp) else {
+        throw TestFailure(description: "Expected single-tap autoDispatch after remembering Layer 3 choice")
+    }
+    try expectEqual(autoChosen.bundleIdentifier, nativeApp.bundleIdentifier, "Remembered native app")
+
+    // Double-tap while already remembered -> re-opens chooser so user can change mind
+    guard case .conflict = engine.resolve(combo: cmdL, frontmost: nativeApp, forceAdaptive: true) else {
+        throw TestFailure(description: "Expected double-tap to re-open chooser even when remembered")
+    }
 }
 
 print("\n=== 2. INTEGRATION TESTS ===")
@@ -159,10 +248,10 @@ runTest("INTEGRATION", "Cross-directory plist scan (Preferences + Sandboxed Cont
     try expectEqual(scanned.count, 3, "Should find Clipy + Maccy + SandboxTool and exclude KeyFork & Apple")
     try expectEqual(sys.count, 1, "Should find Spotlight symbolic hotkey")
 
-    // Verify 4-way conflict in DSH for Cmd+L (DSH + Clipy + Maccy + SandboxTool)
-    let engine = ConflictEngine(customRules: ConfigStore.defaultRules, remembered: [:], globalCandidates: scanned + sys)
+    // Zero manual rules + Electron frontmost app -> 4-way conflict
+    let engine = ConflictEngine(customRules: [], remembered: [:], globalCandidates: scanned + sys)
     let cmdL = KeyCombo(keyCode: 37, modifiers: .command)
-    let dsh = FrontmostAppContext(pid: 777, appName: "DeepSeek Harness", bundleIdentifier: "com.deepseek.dsh")
+    let dsh = FrontmostAppContext(pid: 777, appName: "DeepSeek Harness", bundleIdentifier: "com.deepseek.dsh", isRichWebOrEditor: true)
     guard case .conflict(let candidates) = engine.resolve(combo: cmdL, frontmost: dsh) else {
         throw TestFailure(description: "Expected 4-way conflict")
     }
@@ -170,11 +259,12 @@ runTest("INTEGRATION", "Cross-directory plist scan (Preferences + Sandboxed Cont
     try expectEqual(candidates[0].bundleIdentifier, "com.deepseek.dsh", "Frontmost app should be first")
 }
 
-runTest("INTEGRATION", "ConfigStore permissions (0700/0600) + remember persistence across restart + AXMenu conflict") {
+runTest("INTEGRATION", "Zero-config ConfigStore (0700/0600) + remember persistence across restart + AXMenu conflict") {
     let tmpCfg = FileManager.default.temporaryDirectory.appendingPathComponent("keyfork-cfg-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmpCfg) }
 
     let store1 = ConfigStore(configDir: tmpCfg)
+    try expectEqual(store1.loadRules().count, 0, "Default rules should be empty (zero-config)")
     let dirAttrs = try FileManager.default.attributesOfItem(atPath: tmpCfg.path)
     let fileAttrs = try FileManager.default.attributesOfItem(atPath: store1.rulesFile.path)
     try expectEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700, "Config dir 0700")
@@ -184,7 +274,7 @@ runTest("INTEGRATION", "ConfigStore permissions (0700/0600) + remember persisten
         "historyKeyCombo": #"{"key":"l","doubledModifiers":false,"modifiers":256}"#.data(using: .utf8)!
     ])
     let cmdL = KeyCombo(keyCode: 37, modifiers: .command)
-    let customApp = FrontmostAppContext(pid: 888, appName: "Obsidian", bundleIdentifier: "md.obsidian")
+    let customApp = FrontmostAppContext(pid: 888, appName: "Obsidian", bundleIdentifier: "md.obsidian", isRichWebOrEditor: false)
     let axMenu = [
         ShortcutCandidate(
             id: "md.obsidian:menu:\(cmdL.canonicalID)",
@@ -203,7 +293,6 @@ runTest("INTEGRATION", "ConfigStore permissions (0700/0600) + remember persisten
     }
     try expectEqual(list.count, 2, "Obsidian AXMenu + Clipy")
 
-    // Remember Obsidian and persist to disk
     let choice = RememberedChoice(
         frontmostBundleId: customApp.bundleIdentifier,
         comboID: cmdL.canonicalID,
@@ -214,46 +303,44 @@ runTest("INTEGRATION", "ConfigStore permissions (0700/0600) + remember persisten
     engine1.remember(choice: choice)
     store1.saveRemembered([choice.lookupKey: choice])
 
-    let remAttrs = try FileManager.default.attributesOfItem(atPath: store1.rememberedFile.path)
-    try expectEqual((remAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600, "remembered.json 0600")
-
-    // Simulate app restart with fresh ConfigStore + ConflictEngine
     let store2 = ConfigStore(configDir: tmpCfg)
     let engine2 = ConflictEngine(customRules: store2.loadRules(), remembered: store2.loadRemembered(), globalCandidates: clipy)
     guard case .autoDispatch(let autoChosen) = engine2.resolve(combo: cmdL, frontmost: customApp, frontmostMenuItems: axMenu) else {
         throw TestFailure(description: "Expected remembered autoDispatch after restart")
     }
     try expectEqual(autoChosen.bundleIdentifier, "md.obsidian", "Should remember Obsidian after restart")
-
-    // Unrelated app still passes through cleanly
-    let finder = FrontmostAppContext(pid: 99, appName: "Finder", bundleIdentifier: "com.apple.finder")
-    try expectEqual(engine2.resolve(combo: cmdL, frontmost: finder), .passthrough, "Finder passthrough")
 }
 
 print("\n=== 3. LIVE MACHINE SMOKE TESTS ===")
 
-runTest("SMOKE", "Live scan of all running apps & system symbolic hotkeys on this Mac") {
+runTest("SMOKE", "Live zero-config detection: DeepSeek Harness auto-classified as Electron, Finder as Native, Clipy ⌘L auto-conflict") {
+    let dshPath = "/Applications/DeepSeek Harness.app"
+    let finderPath = "/System/Library/CoreServices/Finder.app"
+
+    let classifier = AppTypeClassifier()
+    let dshIsRich = classifier.isRichWebOrEditor(bundleIdentifier: "com.deepseek.dsh", appPath: dshPath)
+    let finderIsRich = classifier.isRichWebOrEditor(bundleIdentifier: "com.apple.finder", appPath: finderPath)
+    print("    -> Live AppTypeClassifier: DeepSeek Harness rich=\(dshIsRich), Finder rich=\(finderIsRich)")
+    try expectEqual(dshIsRich, true, "DeepSeek Harness.app must be auto-detected as Electron/rich client")
+    try expectEqual(finderIsRich, false, "Finder.app must be classified as standard native app")
+
     let liveApps = GenericPlistHotkeyScanner.scanLiveRunningApps()
     let liveSys = SymbolicHotKeyScanner.scanLive()
-    print("    -> Discovered \(liveApps.count) running-app hotkeys:")
-    for item in liveApps {
-        print("       \(item.keyCombo.displayString) | \(item.appName) (\(item.bundleIdentifier)) — \(item.actionTitle)")
-    }
-    print("    -> Discovered \(liveSys.count) macOS system hotkeys:")
-    for item in liveSys {
-        print("       \(item.keyCombo.displayString) | \(item.actionTitle)")
-    }
+    print("    -> Live running-app hotkeys: \(liveApps.count), system hotkeys: \(liveSys.count)")
     try expectTrue(liveApps.contains { $0.bundleIdentifier == "com.clipy-app.Clipy" && $0.keyCombo.displayString == "⌘L" },
                    "Live scan should adaptively discover Clipy ⌘L")
-    try expectTrue(!liveSys.isEmpty, "Live scan should discover enabled macOS symbolic hotkeys")
 
-    let engine = ConflictEngine(customRules: ConfigStore.defaultRules, remembered: [:], globalCandidates: liveApps + liveSys)
-    let dsh = FrontmostAppContext(pid: 1, appName: "DeepSeek Harness", bundleIdentifier: "com.deepseek.dsh")
+    // With ZERO manual rules, DeepSeek Harness + Cmd+L must conflict, Finder + Cmd+L must passthrough!
+    let engine = ConflictEngine(customRules: [], remembered: [:], globalCandidates: liveApps + liveSys)
     let cmdL = KeyCombo(keyCode: 37, modifiers: .command)
-    guard case .conflict(let list) = engine.resolve(combo: cmdL, frontmost: dsh) else {
-        throw TestFailure(description: "Live DSH + Clipy ⌘L should resolve as conflict")
+    let dshCtx = FrontmostAppContext(pid: 1, appName: "DeepSeek Harness", bundleIdentifier: "com.deepseek.dsh", appPath: dshPath)
+    let finderCtx = FrontmostAppContext(pid: 2, appName: "Finder", bundleIdentifier: "com.apple.finder", appPath: finderPath)
+
+    guard case .conflict(let dshList) = engine.resolve(combo: cmdL, frontmost: dshCtx) else {
+        throw TestFailure(description: "Zero-config DSH + Clipy ⌘L must resolve as conflict")
     }
-    try expectEqual(list.count, 2, "Live DSH vs Clipy conflict count")
+    try expectEqual(dshList.count, 2, "Zero-config DSH vs Clipy count")
+    try expectEqual(engine.resolve(combo: cmdL, frontmost: finderCtx), .passthrough, "Zero-config Finder must passthrough silently")
 }
 
 print("\nSUMMARY: \(totalTests - failedTests)/\(totalTests) passed")

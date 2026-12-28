@@ -54,6 +54,8 @@ public final class EventTapManager: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var isPaused = false
     private var isChooserOpen = false
+    private var lastPassthroughTap: (combo: KeyCombo, bundleID: String, time: TimeInterval)?
+    private let doubleTapWindowSec: TimeInterval = 0.40
     public private(set) var activeLayer: TapLayer = .none
 
     public var onConflict: ((KeyCombo, FrontmostAppContext?, [ShortcutCandidate]) -> Void)?
@@ -217,16 +219,37 @@ public final class EventTapManager: @unchecked Sendable {
             menuItems = []
         }
 
-        let resolution = engine.resolve(combo: combo, frontmost: frontContext, frontmostMenuItems: menuItems)
+        let now = ProcessInfo.processInfo.systemUptime
+        let frontBundle = frontContext?.bundleIdentifier ?? ""
+        let isDoubleTapEscape: Bool
+        if let prev = lastPassthroughTap,
+           prev.combo == combo,
+           prev.bundleID == frontBundle,
+           (now - prev.time) <= doubleTapWindowSec {
+            isDoubleTapEscape = true
+            lastPassthroughTap = nil
+        } else {
+            isDoubleTapEscape = false
+        }
+
+        let resolution = engine.resolve(
+            combo: combo,
+            frontmost: frontContext,
+            frontmostMenuItems: menuItems,
+            forceAdaptive: isDoubleTapEscape
+        )
         switch resolution {
         case .passthrough:
+            lastPassthroughTap = (combo, frontBundle, now)
             return Unmanaged.passUnretained(event)
         case .autoDispatch(let candidate):
+            lastPassthroughTap = (combo, frontBundle, now)
             DispatchQueue.main.async {
                 EventTapManager.dispatch(candidate: candidate)
             }
             return nil
         case .conflict(let candidates):
+            lastPassthroughTap = nil
             isChooserOpen = true
             DispatchQueue.main.async { [weak self] in
                 self?.onConflict?(combo, frontContext, candidates)

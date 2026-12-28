@@ -93,17 +93,21 @@ public struct KeyCombo: Hashable, Codable, Sendable {
 }
 
 public enum CandidateSource: String, Codable, Sendable {
-    case frontmostMenu   // Discovered live from AXMenuBar
-    case customAppRule   // User / built-in rule for in-app shortcuts (Electron/Web/etc.)
-    case plistGlobal     // Discovered from a background app's plist (e.g., Clipy)
-    case systemHotkey    // Discovered from com.apple.symbolichotkeys
+    case frontmostMenu     // Discovered live from AXMenuBar
+    case editorKeybindings // Auto-discovered from VS Code / Cursor / DSH keybindings.json
+    case customAppRule     // Optional user rule in rules.json
+    case adaptiveFrontmost // Layer 2/3 adaptive candidate for Electron/Web/IDE/Terminal or double-tap escape
+    case plistGlobal       // Discovered from a background app's plist (e.g., Clipy, Easydict, Maccy)
+    case systemHotkey      // Discovered from com.apple.symbolichotkeys
 
     public var badgeLabel: String {
         switch self {
-        case .frontmostMenu: return "前台菜单"
-        case .customAppRule: return "前台应用"
-        case .plistGlobal:   return "全局热键"
-        case .systemHotkey:  return "系统热键"
+        case .frontmostMenu:     return "前台菜单"
+        case .editorKeybindings: return "编辑器配置"
+        case .customAppRule:     return "自定义规则"
+        case .adaptiveFrontmost: return "前台应用"
+        case .plistGlobal:       return "全局热键"
+        case .systemHotkey:      return "系统热键"
         }
     }
 }
